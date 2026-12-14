@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { log } from 'apify';
 import type { DataMapping } from '../types.js';
 
 const actorMock = vi.hoisted(() => ({
@@ -6,12 +7,13 @@ const actorMock = vi.hoisted(() => ({
     pushed: [] as Record<string, unknown>[],
     failed: undefined as string | undefined,
     output: undefined as Record<string, unknown> | undefined,
+    savedState: undefined as Record<string, unknown> | undefined,
 }));
 
 vi.mock('apify', () => ({
     log: { info: vi.fn(), warning: vi.fn(), error: vi.fn() },
     Actor: {
-        openKeyValueStore: async () => ({ getValue: async () => null, setValue: async () => undefined }),
+        openKeyValueStore: async () => ({ getValue: async () => actorMock.savedState, setValue: async () => undefined }),
         on: vi.fn(),
         openDataset: async () => ({
             getData: async ({ offset, limit }: { offset: number; limit: number }) => ({
@@ -384,6 +386,9 @@ describe('runCompanyImport', () => {
         actorMock.pushed = [];
         actorMock.failed = undefined;
         actorMock.output = undefined;
+        actorMock.savedState = undefined;
+        vi.mocked(log.info).mockClear();
+        vi.mocked(log.warning).mockClear();
         batchRead = vi.spyOn(api, 'batchReadCompanies').mockResolvedValue(new Map());
         batchUpdate = vi
             .spyOn(api, 'batchUpdateCompanies')
@@ -591,6 +596,139 @@ describe('runCompanyImport', () => {
                 totalRows: 2,
                 totalUpdated: 1,
                 totalSkipped: 1,
+            });
+        });
+    });
+
+    describe('target-URL retention', () => {
+        const unrelatedItems = (count: number) =>
+            Array.from({ length: count }, (_, i) => ({
+                ...base,
+                originalStartUrl: `https://unrelated-${i}.example`,
+                scrapedUrls: [`https://unrelated-${i}.example/`],
+                linkedIns: [`https://www.linkedin.com/company/unrelated-${i}`],
+            }));
+
+        it('retains only target URLs from a dataset with thousands of unrelated items', async () => {
+            actorMock.items = [...unrelatedItems(5000), kiwi];
+            await runCompanyImport(input([{ url: 'kiwi.com', companyId: '1' }]));
+            expect(actorMock.failed).toBeUndefined();
+            expect(actorMock.pushed).toHaveLength(1);
+            expect(actorMock.pushed[0]).toMatchObject({ companyId: '1', status: 'imported' });
+            // Unrelated dataset URLs are never resolved, so only the target company is written.
+            expect(batchUpdate).toHaveBeenCalledTimes(1);
+            expect(batchUpdate.mock.calls[0][1].map((u: { id: string }) => u.id)).toEqual(['1']);
+            expect(actorMock.output).toMatchObject({
+                totalCompanies: 1,
+                totalUpdated: 1,
+                totalSkipped: 0,
+                totalFailed: 0,
+                totalRows: 1,
+            });
+            expect(vi.mocked(log.info).mock.calls.flat()).toContain(
+                'Scanned 5001 dataset items; retained 1 target URLs (1 requested)',
+            );
+        });
+
+        it('matches target URLs across protocol, www, host case, trailing slash and whitespace variants', async () => {
+            actorMock.items = [{ ...kiwi, originalStartUrl: 'HTTP://WWW.KIWI.com/' }];
+            await runCompanyImport(input([{ url: '  https://kiwi.com  ', companyId: '1' }]));
+            expect(actorMock.failed).toBeUndefined();
+            expect(actorMock.pushed).toHaveLength(1);
+            expect(actorMock.pushed[0]).toMatchObject({
+                companyId: '1',
+                companyUrl: 'https://kiwi.com',
+                status: 'imported',
+            });
+        });
+
+        it('keeps the skipped unmatched outcome for a target with no dataset item', async () => {
+            actorMock.items = [kiwi];
+            await runCompanyImport(
+                input([
+                    { url: 'kiwi.com', companyId: '1' },
+                    { url: 'missing.com', companyId: '2' },
+                ]),
+            );
+            expect(actorMock.pushed.map((r) => [r.companyId, r.status, r.error])).toEqual([
+                ['1', 'imported', undefined],
+                ['2', 'skipped', 'No matching dataset item found'],
+            ]);
+            expect(actorMock.output?.unmatchedCompanies).toEqual(['missing.com']);
+        });
+
+        it('retains nothing and writes nothing when no mapping entry has a URL', async () => {
+            actorMock.items = [kiwi, hotjar];
+            await runCompanyImport(input([{ companyId: '1' }, { url: '   ', companyId: '2' }]));
+            expect(actorMock.failed).toBeUndefined();
+            expect(actorMock.pushed.map((r) => [r.companyId, r.error])).toEqual([
+                ['1', 'No company URL provided'],
+                ['2', 'No company URL provided'],
+            ]);
+            expect(batchUpdate).not.toHaveBeenCalled();
+            expect(vi.mocked(log.info).mock.calls.flat()).toContain(
+                'Scanned 2 dataset items; retained 0 target URLs (0 requested)',
+            );
+        });
+
+        it('behaves identically when the mapping targets every dataset URL', async () => {
+            await runCompanyImport(
+                input([
+                    { url: 'kiwi.com', companyId: '1' },
+                    { url: 'https://hotjar.com', companyId: '2' },
+                    { url: 'https://fieldfisher.com', companyId: '3' },
+                    { url: 'https://pipedrive.com', companyId: '4' },
+                    { url: 'https://www.joesstonecrab.com', companyId: '5' },
+                ]),
+            );
+            expect(actorMock.failed).toBeUndefined();
+            expect(actorMock.pushed.map((r) => r.status)).toEqual([
+                'imported',
+                'skipped',
+                'skipped',
+                'imported',
+                'imported',
+            ]);
+            expect(actorMock.output).toMatchObject({
+                totalCompanies: 5,
+                totalUpdated: 3,
+                totalSkipped: 2,
+                totalFailed: 0,
+                totalRows: 5,
+            });
+        });
+
+        it('resumes from migration state while still filtering retention', async () => {
+            actorMock.savedState = {
+                results: [{
+                    kind: 'company',
+                    companyId: '1',
+                    companyUrl: 'kiwi.com',
+                    status: 'imported',
+                    created: 0,
+                    updated: 1,
+                    skipped: 0,
+                    failed: 0,
+                    rowsTotal: 1,
+                    propertiesWritten: [],
+                    fields: {},
+                }],
+                processedIndex: 1,
+            };
+            actorMock.items = [kiwi, hotjar];
+            await runCompanyImport(
+                input([
+                    { url: 'kiwi.com', companyId: '1' },
+                    { url: 'https://hotjar.com', companyId: '2' },
+                ]),
+            );
+            expect(actorMock.pushed).toHaveLength(1);
+            expect(actorMock.pushed[0]).toMatchObject({ companyId: '2' });
+            expect(actorMock.output).toMatchObject({
+                totalCompanies: 2,
+                totalUpdated: 1,
+                totalSkipped: 1,
+                totalRows: 2,
             });
         });
     });

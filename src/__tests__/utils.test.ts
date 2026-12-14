@@ -1,5 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { filterSkippedProperties, findDeadSources, getValueAtPath, mapItemToProperties, normalizeUrl } from '../utils.js';
+import {
+    buildTargetUrlSet,
+    createDeadSourceTracker,
+    filterSkippedProperties,
+    findDeadSources,
+    getValueAtPath,
+    mapItemToProperties,
+    normalizeUrl,
+} from '../utils.js';
 
 describe('getValueAtPath', () => {
     it('returns top-level value', () => {
@@ -204,5 +212,64 @@ describe('normalizeUrl', () => {
 
     it('trims whitespace', () => {
         expect(normalizeUrl('  example.com  ')).toBe('example.com');
+    });
+});
+
+describe('buildTargetUrlSet', () => {
+    it('matches dataset URLs across protocol, www, host case, trailing slash and whitespace variants', () => {
+        const targets = buildTargetUrlSet([{ url: '  https://www.Acme.com/ ' }]);
+        expect(targets.size).toBe(1);
+        for (const variant of ['acme.com', 'HTTP://WWW.ACME.COM//', ' https://acme.com ']) {
+            expect(targets.keyOf(variant)).toBe('acme.com');
+            expect(targets.isTarget(variant)).toBe(true);
+        }
+    });
+
+    it('rejects non-target URLs', () => {
+        const targets = buildTargetUrlSet([{ url: 'acme.com' }]);
+        expect(targets.keyOf('https://other.com')).toBeNull();
+        expect(targets.isTarget('https://acme.com/about')).toBe(false);
+    });
+
+    it('ignores missing, empty and blank mapping URLs, and URLs that normalize to nothing', () => {
+        const targets = buildTargetUrlSet([{}, { url: '' }, { url: '   ' }, { url: null }, { url: 'https://' }]);
+        expect(targets.size).toBe(0);
+        expect(targets.keyOf('')).toBeNull();
+        expect(targets.keyOf('https://')).toBeNull();
+    });
+
+    it('never matches blank or non-string dataset URLs, even alongside real targets', () => {
+        const targets = buildTargetUrlSet([{ url: 'acme.com' }, { url: '  ' }]);
+        for (const value of ['', '   ', undefined, null, 42, {}]) {
+            expect(targets.keyOf(value)).toBeNull();
+            expect(targets.isTarget(value)).toBe(false);
+        }
+    });
+
+    it('dedupes normalized variants', () => {
+        const targets = buildTargetUrlSet([{ url: 'acme.com' }, { url: 'https://www.acme.com/' }, { url: 'b.com' }]);
+        expect(targets.size).toBe(2);
+    });
+});
+
+describe('createDeadSourceTracker', () => {
+    it('matches findDeadSources over all rows when fed in batches', () => {
+        const tracker = createDeadSourceTracker(['email', 'phone', 'emial']);
+        tracker.observe([{ email: 'a@x.com' }]);
+        expect(tracker.settled).toBe(false);
+        tracker.observe([{ phone: '123' }]);
+        expect(tracker.deadSources).toEqual(['emial']);
+    });
+
+    it('settles once every source resolved', () => {
+        const tracker = createDeadSourceTracker(['a']);
+        tracker.observe([{ a: 1 }]);
+        expect(tracker.settled).toBe(true);
+        expect(tracker.deadSources).toEqual([]);
+    });
+
+    it('is settled immediately with no sources and flags everything when no rows are seen', () => {
+        expect(createDeadSourceTracker([]).settled).toBe(true);
+        expect(createDeadSourceTracker(['a', 'b']).deadSources).toEqual(['a', 'b']);
     });
 });

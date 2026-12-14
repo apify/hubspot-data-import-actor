@@ -166,3 +166,64 @@ export const normalizeUrl = (url: string): string => {
     normalized = normalized.replace(/\/+$/, '');
     return normalized;
 };
+
+/**
+ * The host part of a URL after `normalizeUrl` (`https://www.Acme.com/about?x=1` → `acme.com`).
+ */
+export const urlHost = (url: string): string => normalizeUrl(url).split(/[/?#]/, 1)[0];
+
+/** Whether a host looks like a real web host: dotted, no empty labels, no whitespace. */
+export const isHostLike = (host: string): boolean => /^[^\s./]+(\.[^\s./]+)+$/.test(host);
+
+/**
+ * The normalized target URLs of one import batch. Every batch scans the whole shared
+ * enrichment dataset; `keyOf` decides which dataset URLs this batch retains, so memory
+ * stays bounded by the batch instead of the dataset. Both import modes use this one filter.
+ */
+export interface TargetUrlSet {
+    /** Number of distinct normalized target URLs (blank mapping URLs are not targets). */
+    readonly size: number;
+    /** The normalized key of `url` when it is a target; `null` for non-targets and blank or non-string values. */
+    keyOf: (url: unknown) => string | null;
+    isTarget: (url: unknown) => boolean;
+    /** Whether `url` is not a target but shares its host with one (e.g. `acme.com/about` vs target `acme.com`). */
+    isSameHostNonTarget: (url: unknown) => boolean;
+}
+
+export const buildTargetUrlSet = (companyUrlMapping: ReadonlyArray<{ url?: string | null }>): TargetUrlSet => {
+    const keys = new Set<string>();
+    for (const { url } of companyUrlMapping) {
+        if (!url?.trim()) continue;
+        const key = normalizeUrl(url);
+        if (key) keys.add(key);
+    }
+    const hosts = new Set([...keys].map(urlHost).filter(Boolean));
+    const keyOf = (url: unknown): string | null => {
+        if (typeof url !== 'string' || !url.trim()) return null;
+        const key = normalizeUrl(url);
+        return keys.has(key) ? key : null;
+    };
+    const isSameHostNonTarget = (url: unknown): boolean =>
+        typeof url === 'string' && !!url.trim() && keyOf(url) === null && hosts.has(urlHost(url));
+    return { size: keys.size, keyOf, isTarget: (url) => keyOf(url) !== null, isSameHostNonTarget };
+};
+
+/**
+ * Incremental `findDeadSources` over rows seen one batch at a time, so a dataset-wide
+ * answer needs no retained rows. `settled` turns true once every source has resolved,
+ * after which callers can stop feeding rows.
+ */
+export const createDeadSourceTracker = (sources: ReadonlyArray<string>) => {
+    let remaining = [...sources];
+    return {
+        get settled(): boolean {
+            return remaining.length === 0;
+        },
+        observe(rows: ReadonlyArray<DatasetItem>): void {
+            if (remaining.length > 0) remaining = findDeadSources(rows, remaining);
+        },
+        get deadSources(): string[] {
+            return [...remaining];
+        },
+    };
+};
