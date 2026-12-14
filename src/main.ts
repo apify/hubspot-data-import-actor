@@ -1,14 +1,18 @@
 import { Actor, log } from 'apify';
 import type { ActorOutput, CompanyResult, ContactImportStats, ContactResult, LeadsEnrichmentRow } from './types.js';
 import { validateInput, LeadsEnrichmentRowSchema } from './validation.js';
-import { findDeadSources, normalizeUrl } from './utils.js';
+import { buildTargetUrlSet, createDeadSourceTracker, normalizeUrl } from './utils.js';
 import { processCompanyLeads, type ContactObservability } from './contacts.js';
 import { HubspotAuthError, ensureApifyPropertiesExist, ensureLastEnrichedFieldsProperty, getContactPropertyLabels } from './api.js';
 import {
     assertSomeCompaniesMatch,
     assertSomeWritesSucceeded,
     assertVerificationDataPresent,
+    createStartUrlScan,
+    createVerificationDataScan,
     deriveCompanyStatus,
+    observeStartUrl,
+    observeVerificationData,
 } from './failStates.js';
 import { runCompanyImport } from './company.js';
 
@@ -18,6 +22,17 @@ interface MigrationState {
     results: CompanyResult[];
     processedIndex: number;
 }
+
+// Parses raw leadsEnrichment rows, dropping malformed ones (reported via `onMalformed` when given).
+const parseLeadRows = (raw: unknown[], onMalformed?: (message: string) => void): LeadsEnrichmentRow[] => {
+    const leads: LeadsEnrichmentRow[] = [];
+    for (const row of raw) {
+        const parsed = LeadsEnrichmentRowSchema.safeParse(row);
+        if (parsed.success) leads.push(parsed.data);
+        else onMalformed?.(parsed.error.message);
+    }
+    return leads;
+};
 
 const emptyStats = (rowsTotal = 0, error?: string): ContactImportStats => ({
     created: 0,
@@ -90,15 +105,32 @@ try {
 
     log.info('Fetching dataset items...');
     const dataset = await Actor.openDataset(datasetId);
-    // Memory: only retain the `leadsEnrichment` arrays keyed by normalized URL.
-    // Enrichment dataset items can carry large payloads (SERP results, scraped HTML, etc.)
-    // we never use here; dropping them keeps the actor's memory bounded by leads count.
+    // Memory: only retain the `leadsEnrichment` arrays keyed by normalized URL, and only for
+    // this run's target URLs. Enrichment dataset items can carry large payloads (SERP results,
+    // scraped HTML, etc.) we never use here; every import batch shares the full enrichment
+    // dataset, so retaining unrelated items would scale memory with the whole dataset instead
+    // of with the batch. All dataset pages are still scanned; only retention is filtered.
     const leadsByUrl = new Map<string, LeadsEnrichmentRow[]>();
+    const targets = buildTargetUrlSet(companyUrlMapping);
     // URLs whose item has no leadsEnrichment array at all (vs an explicit `[]`, which is a valid no-results item).
     const invalidSourceUrls = new Set<string>();
+    // Dataset-wide diagnostics: both describe the enrichment run / mapping config rather than this
+    // batch's companies, so they are fed rows from EVERY scanned item (target or not) and every
+    // batch reaches the same verdict as the pre-batching single run. Only flags/source names are
+    // kept, never rows; non-target rows are parsed only while one of the checks is still undecided.
+    const verificationScan = createVerificationDataScan();
+    // Start-URL format signals for the no-match check; observed on every item, cheap string ops only.
+    const startUrlScan = createStartUrlScan();
+    const deadSourceTracker = createDeadSourceTracker(cleanedMappings.map((m) => m.source));
+    const observeDatasetWide = (leads: LeadsEnrichmentRow[]) => {
+        observeVerificationData(verificationScan, leads);
+        deadSourceTracker.observe(leads as Record<string, unknown>[]);
+    };
+    const datasetWideUndecided = () => (onlyVerifiedEmails && !verificationScan.anyVerification) || !deadSourceTracker.settled;
     const PAGE_SIZE = 50;
     let offset = 0;
     let totalItems = 0;
+    let scannedItems = 0;
 
     while (true) {
         const { items } = await dataset.getData({ offset, limit: PAGE_SIZE });
@@ -107,18 +139,20 @@ try {
         for (const item of items) {
             const url = item.originalStartUrl;
             if (typeof url !== 'string' || !url) continue;
-            const key = normalizeUrl(url);
+            scannedItems++;
+            observeStartUrl(startUrlScan, url, targets);
+            const key = targets.keyOf(url);
+            if (key === null) {
+                // Another batch's company: feed the dataset-wide checks, retain nothing.
+                if (datasetWideUndecided() && Array.isArray(item.leadsEnrichment)) {
+                    observeDatasetWide(parseLeadRows(item.leadsEnrichment));
+                }
+                continue;
+            }
             if (!Array.isArray(item.leadsEnrichment)) invalidSourceUrls.add(key);
             const raw = Array.isArray(item.leadsEnrichment) ? item.leadsEnrichment : [];
-            const leads: LeadsEnrichmentRow[] = [];
-            for (const row of raw) {
-                const parsed = LeadsEnrichmentRowSchema.safeParse(row);
-                if (!parsed.success) {
-                    log.warning(`Skipping malformed leadsEnrichment row — ${parsed.error.message}`);
-                } else {
-                    leads.push(parsed.data);
-                }
-            }
+            const leads = parseLeadRows(raw, (message) => log.warning(`Skipping malformed leadsEnrichment row — ${message}`));
+            observeDatasetWide(leads);
             const existing = leadsByUrl.get(key);
             if (existing) existing.push(...leads);
             else leadsByUrl.set(key, leads);
@@ -133,15 +167,18 @@ try {
         throw new Error(`Dataset "${datasetId}" is empty. Please provide a dataset with at least one item.`);
     }
 
-    log.info(`Fetched ${totalItems} items from dataset, mapped ${leadsByUrl.size} unique URLs`);
+    log.info(`Scanned ${scannedItems} dataset items; retained ${leadsByUrl.size} target URLs (${targets.size} requested)`);
 
-    assertSomeCompaniesMatch(companyUrlMapping, leadsByUrl);
-    assertVerificationDataPresent(onlyVerifiedEmails, leadsByUrl);
+    // Per batch (its companies) gated by dataset-wide start-URL signals: a batch whose companies
+    // have no URL or no scraped items gets per-company rows; only a start-URL format problem throws.
+    assertSomeCompaniesMatch(companyUrlMapping, leadsByUrl, startUrlScan);
+    // Dataset-wide (see above): about the enrichment run, identical for every batch.
+    assertVerificationDataPresent(onlyVerifiedEmails, verificationScan);
 
     // With no source whitelist, a typo'd mapping source is silently skipped on every
-    // row — surface it once per run rather than per row or per company.
-    const allLeads = [...leadsByUrl.values()].flat() as Record<string, unknown>[];
-    const deadSources = findDeadSources(allLeads, cleanedMappings.map((m) => m.source));
+    // row — surface it once per run rather than per row or per company. Dataset-wide, so a
+    // source that only resolves on other batches' companies is not reported as a typo.
+    const { deadSources } = deadSourceTracker;
     if (deadSources.length > 0) {
         log.warning(`Mapping sources resolved on no dataset row — check for typos: ${deadSources.map((s) => `"${s}"`).join(', ')}`);
     }
@@ -230,7 +267,12 @@ try {
     const totalFailed = results.reduce((sum, r) => sum + r.failed, 0);
     const totalRows = results.reduce((sum, r) => sum + r.rowsTotal, 0);
 
-    const anyCompanyHadError = results.some((r) => r.error != null || r.failed > 0);
+    // Only companies that had lead rows to write can make "all writes failed" true. Rows with no
+    // input (no company URL, no matching dataset item, item without leadsEnrichment) carry their
+    // own per-company error; counting them would fail a whole import batch whose slice simply had
+    // nothing to write (e.g. a batch of URL-less companies) and hide those per-company reasons
+    // behind one run-level message.
+    const anyCompanyHadError = results.some((r) => r.rowsTotal > 0 && (r.error != null || r.failed > 0));
     assertSomeWritesSucceeded({ totalCreated, totalUpdated, totalFailed, anyCompanyHadError });
 
     const output: ActorOutput = {

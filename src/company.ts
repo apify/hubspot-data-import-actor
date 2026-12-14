@@ -1,7 +1,7 @@
 import { Actor, log } from 'apify';
 import type { ActorOutput, CompanyResult, DataMapping } from './types.js';
 import { validateInput } from './validation.js';
-import { filterSkippedProperties, normalizeUrl } from './utils.js';
+import { buildTargetUrlSet, filterSkippedProperties, normalizeUrl } from './utils.js';
 import {
     COMPANY_BATCH_SIZE,
     HubspotAuthError,
@@ -455,23 +455,30 @@ export const runCompanyImport = async (rawInput: unknown): Promise<void> => {
 
         log.info(`Starting company import for ${companies.length} companies from dataset ${datasetId}`);
         const dataset = await Actor.openDataset(datasetId);
+        // Retain only this run's target URLs: every import batch shares the full enrichment
+        // dataset, so unrelated items would make memory scale with the dataset instead of the batch.
+        // All dataset pages are still scanned; only retention is filtered.
+        const targets = buildTargetUrlSet(companyUrlMapping);
         const itemsByUrl = new Map<string, DatasetItem>();
         const PAGE_SIZE = 50;
         let offset = 0;
+        let scannedItems = 0;
         while (true) {
             const { items } = await dataset.getData({ offset, limit: PAGE_SIZE });
             if (!items || items.length === 0) break;
             for (const item of items) {
                 const url = item.originalStartUrl;
                 if (typeof url !== 'string' || !url) continue;
-                const key = normalizeUrl(url);
+                scannedItems++;
+                const key = targets.keyOf(url);
+                if (key === null) continue;
                 const existing = itemsByUrl.get(key);
                 itemsByUrl.set(key, existing ? mergeItems(existing, item) : item);
             }
             offset += items.length;
             if (items.length < PAGE_SIZE) break;
         }
-        log.info(`Fetched ${offset} items from dataset, mapped ${itemsByUrl.size} unique URLs`);
+        log.info(`Scanned ${scannedItems} dataset items; retained ${itemsByUrl.size} target URLs (${targets.size} requested)`);
 
         const unmatchedCompanies: string[] = [];
 
